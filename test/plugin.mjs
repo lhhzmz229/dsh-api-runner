@@ -461,6 +461,21 @@ await ok('工具描述提醒「不要自己在沙箱里跑 mvn」', () => {
     assert.ok(/先.*编译|编译.*再/.test(desc), '应说明插件会先编译再重启');
 });
 
+await ok('工具描述说明 classpath 由 Maven 解析', () => {
+    const tool = registered.tools[0];
+    const desc = String(tool.description || '');
+    /**
+     * 用户报过：start_saved 启动后 NoClassDefFoundError（xxl-job-core 找不到），
+     * 因为插件复用了接管时从 jcmd 抓的不完整 classpath。
+     * 现在改成用 mvn dependency:build-classpath 解析，描述里要说清楚，
+     * 并提示模型不要在解析失败时自己手拼 classpath。
+     */
+    assert.ok(/classpath/i.test(desc), '应提到 classpath');
+    assert.ok(/build-classpath|Maven 重新解析/.test(desc), '应说明用 Maven 解析');
+    assert.ok(/classPathFromMaven|classPathNote/.test(desc), '应说明返回字段，便于排查');
+    assert.ok(/不要自己手拼/.test(desc), '应提醒不要自己手拼 classpath');
+});
+
 await ok('java_action 有 forget（清理幽灵接管记录）', () => {
     const tool = registered.tools[0];
     const enumList = tool.parameters.properties.java_action.enum;

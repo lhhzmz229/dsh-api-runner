@@ -23,6 +23,7 @@ import {
     isAlive,
     killProcessTree,
     resolveMaven,
+    resolveMavenClasspath,
     spawnService,
     waitPort,
     waitPortFree,
@@ -31,6 +32,9 @@ import { normalizeProjectKey } from './util.js';
 import { readFileChunk, readFileTail } from './java.js';
 
 const EMPTY = () => ({ version: 1, runs: {} });
+
+/** classpath 分隔符：Windows 用 ; 其它用 : */
+const isWindowsClassPathSep = () => (process.platform === 'win32' ? ';' : ':');
 
 /** 服务名：取主类最后一段去掉 Application 后缀，作为稳定 id */
 export function serviceIdOf(mainClass) {
@@ -569,15 +573,70 @@ export class JavaRunner {
             }
         }
 
+        /**
+         * 重启时也用 Maven 重新解析 classpath。
+         *
+         * entry.argv 是接管时从 jcmd 快照生成的，里面的 -cp 来自
+         * `java_class_path (initial)`——IDEA 那套可能不完整，缺普通 compile 依赖，
+         * 重启后就会 NoClassDefFoundError。这里优先用 Maven 解析的结果重建 argv；
+         * 解析失败才沿用原 argv。
+         */
+        let argv = entry.argv;
+        let classPathNote = '';
+        let classPathFromMaven = false;
+        if (entry.module && entry.module.rootDir && options.resolveClasspath !== false) {
+            const mvn = await resolveMaven(this.configuredMaven(String(options.mvn || '')));
+            const resolved = await resolveMavenClasspath({
+                mvn,
+                rootDir: entry.module.rootDir,
+                selector: entry.module.selector,
+                moduleDir: entry.module.moduleDir,
+                javaHome: entry.javaHome,
+                timeoutMs: Number(options.classpathTimeoutMs) || 120_000,
+            });
+            if (resolved.ok) {
+                const rebuilt = buildRestartArgv({
+                    javaExe: entry.javaExe,
+                    classPath: resolved.classPath,
+                    mainClass: entry.mainClass,
+                    jvmArgs: entry.jvmArgs || [],
+                    programArgs: entry.programArgs || [],
+                }, {
+                    debug: options.debug || 'port',
+                    debugPort: Number(options.debugPort) || 0,
+                    extraJvmArgs: [`-DdshApiRunner.runId=${entry.id}`],
+                });
+                argv = rebuilt.argv;
+                classPathFromMaven = true;
+                classPathNote = `classpath 由 Maven 解析（${resolved.entries.length} 项`
+                    + `${resolved.extra && resolved.extra.length ? `，${resolved.extra.length} 个工作区模块 target/classes 已前置` : ''}）`;
+            } else {
+                classPathNote = `Maven 解析 classpath 失败，沿用原参数（可能缺依赖）：${resolved.message}`;
+            }
+        }
+
         // 每次重启开一个新日志段，历史启动记录不被覆盖
         const logPath = this.logPathOf(entry.id);
-        const spawned = await spawnService({ javaExe: entry.javaExe, argv: entry.argv, cwd: entry.cwd, logPath });
+        const spawned = await spawnService({ javaExe: entry.javaExe, argv, cwd: entry.cwd, logPath });
         if (!spawned.ok) return { ok: false, code: 'SPAWN_FAILED', message: spawned.message, compile };
 
         const record = { ...entry, pid: spawned.pid, logPath, argv: entry.argv, startedAt: new Date().toISOString(), stoppedAt: '' };
         this._put(cwd, record);
         const health = await this._awaitReady(record, Number(options.timeoutMs) || 120_000, cwd);
-        return { ok: health.ok, code: health.ok ? undefined : 'START_TIMEOUT', id: entry.id, pid: spawned.pid, port: record.port || 0, ports: record.ports || [], health, compile, logPath };
+        return {
+            ok: health.ok,
+            code: health.ok ? undefined : 'START_TIMEOUT',
+            id: entry.id,
+            pid: spawned.pid,
+            port: record.port || 0,
+            ports: record.ports || [],
+            health,
+            compile,
+            logPath,
+            /** classpath 是 Maven 解析的还是沿用原参数——排查缺依赖时看这个 */
+            classPathFromMaven,
+            classPathNote,
+        };
     }
 
     // ---------------------------------------------------------------- 从保存的配置启动
@@ -616,6 +675,43 @@ export class JavaRunner {
             if (!compile.ok) return { ok: false, code: compile.code || 'COMPILE_FAILED', message: `编译失败，未启动：${compile.message}`, compile };
         }
 
+        /**
+         * 用 Maven 重新解析 classpath，不要直接复用保存时抓的那份。
+         *
+         * 保存的 classPath 来自 jcmd 的 `java_class_path (initial)`，
+         * 也就是 IDEA 启动进程时实际用的 classpath。但 IDEA 那套往往不完整
+         * （可能用 module-path、或自己拼接），于是缺普通 compile 依赖，
+         * 启动即 NoClassDefFoundError（用户报过 xxl-job-core 找不到，
+         * 而同一个 pom 用 mvn dependency:build-classpath 出来的 classpath 就正常）。
+         *
+         * 解析失败时退回保存的那份，并注明原因——总比直接起不来强。
+         */
+        let classPath = saved.classPath;
+        let classPathNote = '';
+        let classPathFromMaven = false;
+        if (module && options.resolveClasspath !== false) {
+            const mvn = await resolveMaven(this.configuredMaven(String(options.mvn || '')));
+            const resolved = await resolveMavenClasspath({
+                mvn,
+                rootDir: module.rootDir,
+                selector: module.selector,
+                moduleDir: module.moduleDir,
+                javaHome: saved.javaHome,
+                timeoutMs: Number(options.classpathTimeoutMs) || 120_000,
+            });
+            if (resolved.ok) {
+                classPath = resolved.classPath;
+                classPathFromMaven = true;
+                classPathNote = resolved.extra && resolved.extra.length > 0
+                    ? `classpath 由 Maven 解析（${resolved.entries.length} 项，其中 ${resolved.extra.length} 个工作区模块的 target/classes 已前置）`
+                    : `classpath 由 Maven 解析（${resolved.entries.length} 项）`;
+            } else {
+                classPathNote = `Maven 解析 classpath 失败，退回保存时的版本（可能缺依赖）：${resolved.message}`;
+            }
+        } else if (!module) {
+            classPathNote = '无法推断 Maven 模块，沿用保存时的 classpath（可能缺依赖）';
+        }
+
         // 端口被占（比如 IDEA 里那个还开着）就先说清楚，别拉起来又撞端口
         if (port > 0) {
             const busy = await waitPort('127.0.0.1', port, { timeoutMs: 300 });
@@ -631,7 +727,7 @@ export class JavaRunner {
 
         const built = buildRestartArgv({
             javaExe: saved.javaExe,
-            classPath: saved.classPath,
+            classPath,
             mainClass: saved.mainClass,
             jvmArgs: saved.jvmArgs,
             programArgs: saved.programArgs,
@@ -678,6 +774,10 @@ export class JavaRunner {
             logPath,
             health,
             compile,
+            /** classpath 是 Maven 解析的还是沿用旧配方——排查缺依赖时看这个 */
+            classPathFromMaven,
+            classPathNote,
+            classPathEntries: classPathFromMaven ? classPath.split(isWindowsClassPathSep()).length : 0,
             note: health.ok
                 ? `已按保存的配置启动 ${id}（pid ${spawned.pid}${record.port || port ? `，端口 ${record.port || port}` : ''}）`
                 : `进程已拉起（pid ${spawned.pid}）但 ${health.waitedMs}ms 内端口没就绪，看日志：${logPath}`,

@@ -44,7 +44,7 @@ DSH 插件：把「后端接口清单」「本地服务启停」「日志增量�
 dsh plugin --profile web add dsh-api-runner
 ```
 
-npm 上已发布 `dsh-api-runner@0.3.10`，这条是推荐路径，也是 DSH「插件中心」里一键安装的形式。
+npm 上已发布 `dsh-api-runner@0.3.11`，这条是推荐路径，也是 DSH「插件中心」里一键安装的形式。
 
 ### 从 GitHub 源码安装
 
@@ -76,6 +76,47 @@ DSH 会把仓库 clone 到 profile 的 `node_modules` 下。写成带包名的
 3. **新增 query 编辑栏**。以前只能把 `?a=b` 塞进「路径」输入框，但没人会想到这么做。现在有独立的 query（JSON）栏，支持 `{占位}`，清空即删除。
 
 数据本身不用迁移：之前被抹掉的 `query` 需要你重新填一次（或从 YAML 恢复）。
+
+### 从 0.3.10 升级到 0.3.11
+
+0.3.11 修了**托管启动的 classpath 不完整**（用户报告：`start_saved` 启动后
+`NoClassDefFoundError: com/xxl/job/core/executor/impl/XxlJobSpringExecutor`，
+而同一个项目在 IDEA 里启动完全正常）。
+
+**根因**：托管启动直接把「接管时从 `jcmd` 抓到的
+`java_class_path (initial)`」原样保存并复用。IDEA 启动进程时那套 classpath
+往往不完整（IDEA 可能用 module-path 或自己拼接依赖），于是缺普通 compile 依赖，
+启动即崩。而 `mvn dependency:build-classpath` 产出的 classpath 是完整的——
+报告里也用那个 classpath 手工 `java -cp` 启动成功过。
+
+**修复**：`start_saved` 与 `restart` 现在都会先用 Maven 重新解析 classpath：
+
+```
+mvn -pl <模块> dependency:build-classpath -Dmdep.outputFile=<临时文件>
+```
+
+并把**工作区兄弟模块的 `target/classes` 前置**，覆盖本地仓库里的过期 jar
+（团队不跑 `mvn install` 时，仓库里那份是旧的，会盖住新代码——这是同一份报告里
+提到的次要缺陷）。
+
+顺序示意：
+
+```
+1. invest-modules-fund/target/classes      ← 当前模块最新编译产物
+2. invest-api-system/target/classes        ← 兄弟模块最新产物
+3. invest-api-system-3.6.5.jar             ← 仓库旧 jar（被上面覆盖）
+4. xxl-job-core-2.4.2.jar                  ← 之前缺失的普通依赖
+```
+
+Maven 解析失败时**退回**保存时的 classpath，并在返回里注明原因
+（`classPathFromMaven: false` + `classPathNote`），不会因为解析不了就起不来。
+
+顺带修了一个让这个功能失效的 bug：判断 `target/classes` 是否存在时用了
+`fs.statSync(x).isFile()`，而它是**目录**，永远返回 false ——
+导致「兄弟模块前置」实际从未生效。改用 `isDirectory()`。
+
+新增 `test/classpath.mjs`（7 项）：用假 mvn 脚本验证模块推断、依赖完整性、
+`target/classes` 前置顺序、以及三条失败路径，不需要本机装 Maven。
 
 ### 从 0.3.9 升级到 0.3.10
 

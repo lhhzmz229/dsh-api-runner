@@ -16,6 +16,7 @@
  * 日志：新进程的 stdout/stderr 写到文件（追加），不再受 IDEA 控制台约束。
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { execFile, spawn } from 'node:child_process';
 import { getJavaSnapshot } from './java.js';
@@ -202,6 +203,152 @@ export function inferMavenModule(classPath) {
         return { moduleDir, artifactId, rootDir, pomFile, selector: relative || artifactId };
     }
     return undefined;
+}
+
+/**
+ * 用 Maven 解析某个模块的完整依赖 classpath。
+ *
+ * 为什么必须这么做：
+ *   之前托管启动用的是「接管时从 jcmd 抓到的 classpath」，
+ *   但 IDEA 启动进程时的 classpath 往往不完整（IDEA 可能用 module-path、
+ *   或自己拼接依赖），于是 `java_class_path (initial)` 里缺普通 compile 依赖，
+ *   启动时 NoClassDefFoundError（用户报过 xxl-job-core 找不到）。
+ *
+ *   Maven 的 dependency:build-classpath 是权威来源——它按 pom 解析全部依赖。
+ *   对照实验：同一条命令产出的 classpath 手工启动完全正常。
+ *
+ * 另外把**工作区兄弟模块的 target/classes 前置**：
+ *   dependency:build-classpath 对同 reactor 的兄弟模块会指向本地仓库的 jar，
+ *   团队没跑 mvn install 时那个 jar 是过期的，会盖住新代码。
+ *   前置 target/classes 后行为与 IDEA 一致。
+ *
+ * @returns {{ok:boolean, classPath?:string, entries?:string[], message?:string, extra?:string[]}}
+ */
+export async function resolveMavenClasspath({ mvn, rootDir, selector = '', moduleDir = '', javaHome = '', timeoutMs = 120_000 }) {
+    if (!mvn) return { ok: false, message: '找不到 mvn，无法解析 classpath' };
+    if (!rootDir) return { ok: false, message: '没有 reactor 根目录，无法解析 classpath' };
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-cp-'));
+    const outFile = path.join(tmpDir, 'cp.txt');
+    try {
+        // 分隔符显式指定：Windows 用 ; ，其它用 :
+        const args = [
+            '-pl', selector || '.',
+            'dependency:build-classpath',
+            `-Dmdep.outputFile=${outFile}`,
+            `-Dmdep.pathSeparator=${isWindows ? ';' : ':'}`,
+            '-DincludeScope=runtime',
+            '-q',
+        ];
+        const settings = detectMavenSettings(rootDir, mvn);
+        const settingsArgs = mavenSettingsArgs(settings);
+        const env = { ...process.env };
+        if (javaHome) {
+            env.JAVA_HOME = javaHome;
+            env.PATH = `${path.join(javaHome, 'bin')}${path.delimiter}${env.PATH || ''}`;
+        }
+
+        const result = await new Promise((resolve) => {
+            const timer = setTimeout(() => {
+                resolve({ ok: false, code: 'CLASSPATH_TIMEOUT', message: `解析 classpath 超时（>${timeoutMs}ms）` });
+            }, timeoutMs);
+            const allArgs = [...settingsArgs, ...args];
+            const verbatim = isWindows;
+            const cmd = isWindows
+                ? `"${mvn}" ${allArgs.map((a) => (a.includes(' ') ? `"${a}"` : a)).join(' ')}`
+                : mvn;
+            execFile(
+                isWindows ? 'cmd.exe' : mvn,
+                isWindows ? ['/d', '/c', cmd] : allArgs,
+                {
+                    cwd: rootDir,
+                    env,
+                    timeout: timeoutMs,
+                    windowsHide: true,
+                    maxBuffer: 16 * 1024 * 1024,
+                    windowsVerbatimArguments: verbatim,
+                },
+                (error, stdout, stderr) => {
+                    clearTimeout(timer);
+                    if (error) {
+                        resolve({
+                            ok: false,
+                            code: 'CLASSPATH_FAILED',
+                            message: String(stderr || stdout || error.message || '').split('\n').slice(-6).join('\n').trim()
+                                || error.message,
+                        });
+                        return;
+                    }
+                    resolve({ ok: true });
+                },
+            );
+        });
+
+        if (!result.ok) return result;
+        if (!fileExists(outFile)) {
+            return { ok: false, code: 'CLASSPATH_EMPTY', message: 'mvn 没有产出 classpath 文件（模块可能没有依赖）' };
+        }
+        const raw = readText(outFile).trim();
+        if (raw === '') {
+            return { ok: false, code: 'CLASSPATH_EMPTY', message: 'mvn 产出的 classpath 为空' };
+        }
+
+        const sep = isWindows ? ';' : ':';
+        const deps = raw.split(sep).map((s) => s.trim()).filter(Boolean);
+
+        /**
+         * 前置工作区兄弟模块的 target/classes。
+         * 从 reactor 根往下扫两层内的 pom（够覆盖常见的 root/modules/xxx 结构），
+         * 把存在 target/classes 的都排到前面。
+         */
+        const extra = [];
+        const moduleRoot = moduleDir || path.dirname(path.resolve(rootDir, selector || '.'));
+        const seen = new Set();
+        /** 判断目录存在（不能用 fileExists——那个只认真文件，目录会被判 false） */
+        const dirExists = (dir) => {
+            try {
+                return fs.statSync(dir).isDirectory();
+            } catch {
+                return false;
+            }
+        };
+        const addTargetClasses = (dir) => {
+            const classes = path.join(dir, 'target', 'classes');
+            const key = classes.toLowerCase();
+            if (!seen.has(key) && dirExists(classes)) {
+                seen.add(key);
+                extra.push(classes);
+            }
+        };
+        addTargetClasses(moduleRoot);
+        // 扫同 reactor 下的兄弟模块（最多两层目录）
+        const scan = (dir, depth) => {
+            if (depth > 2) return;
+            let entries;
+            try {
+                entries = fs.readdirSync(dir, { withFileTypes: true });
+            } catch {
+                return;
+            }
+            for (const entry of entries) {
+                if (!entry.isDirectory()) continue;
+                const child = path.join(dir, entry.name);
+                if (entry.name === 'target' || entry.name === 'node_modules' || entry.name.startsWith('.')) continue;
+                if (fileExists(path.join(child, 'pom.xml'))) addTargetClasses(child);
+                scan(child, depth + 1);
+            }
+        };
+        scan(rootDir, 0);
+
+        // 去重：extra 在前，deps 里已有的不重复加
+        const extraKeys = new Set(extra.map((p) => p.toLowerCase()));
+        const rest = deps.filter((d) => !extraKeys.has(d.toLowerCase()));
+        const entries = [...extra, ...rest];
+
+        return { ok: true, classPath: entries.join(sep), entries, extra };
+    } finally {
+        try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
 }
 
 function readText(file) {

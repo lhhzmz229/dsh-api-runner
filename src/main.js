@@ -67,6 +67,14 @@ const TOOL_DESCRIPTION = `开发联调工具（dsh-api-runner）：按配置调�
   和你 PATH 里的 mvn 可能不是同一个；不要因为「我这边 mvn 能跑」就假定插件也能，
   反之亦然——以插件返回的 compile 结果为准。
 
+classpath：start_saved 和 restart 会**用 Maven 重新解析 classpath**
+（mvn dependency:build-classpath），并把工作区兄弟模块的 target/classes 前置，
+所以不会出现「某个 compile 依赖找不到」的 NoClassDefFoundError。
+- 返回里 classPathFromMaven: true 表示用的是 Maven 解析结果；
+- false 且带 classPathNote 时表示解析失败、退回了旧配置——这时候若启动崩在
+  ClassNotFound，把 classPathNote 里的原因告诉用户（常见是找不到 mvn、
+  或模块推断不出来）。不要自己手拼 classpath 去 java -cp 起服务。
+
 什么时候该用 db：
 - 需要确认数据是否真的写进去了（接口返回成功但不确认落库）。
 - 排查数据问题：某条记录状态不对、关联数据缺失、字段值与预期不符。
