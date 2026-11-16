@@ -258,7 +258,17 @@ export async function resolveMavenClasspath({ mvn, rootDir, selector = '', modul
                 ? `"${mvn}" ${allArgs.map((a) => (a.includes(' ') ? `"${a}"` : a)).join(' ')}`
                 : mvn;
             execFile(
-                isWindows ? 'cmd.exe' : mvn,
+                /**
+                 * Windows 上用 ComSpec（cmd.exe 的绝对路径），不要写裸名 'cmd.exe'。
+                 *
+                 * 裸名依赖 PATH 查找，而 DSH 进程的 PATH 不一定含 System32，
+                 * 于是 spawn 直接 ENOENT → 解析瞬间失败 → 静默回退到接管时
+                 * 那份残缺的 classpath → 启动报 NoClassDefFoundError。
+                 * 这个失败很隐蔽：解析失败被当成「回退」而不是硬错误，
+                 * 用户只看到启动崩，看不到真正原因。同文件 compileModule 早就
+                 * 用了 ComSpec，这里统一。
+                 */
+                isWindows ? (process.env.ComSpec || 'cmd.exe') : mvn,
                 isWindows ? ['/d', '/c', cmd] : allArgs,
                 {
                     cwd: rootDir,
@@ -297,9 +307,18 @@ export async function resolveMavenClasspath({ mvn, rootDir, selector = '', modul
         const deps = raw.split(sep).map((s) => s.trim()).filter(Boolean);
 
         /**
-         * 前置工作区兄弟模块的 target/classes。
-         * 从 reactor 根往下扫两层内的 pom（够覆盖常见的 root/modules/xxx 结构），
-         * 把存在 target/classes 的都排到前面。
+         * 前置工作区里**本模块真正依赖的**兄弟模块的 target/classes。
+         *
+         * 为什么不能无差别前置全部模块：
+         *   reactor 下所有模块的 target/classes 都塞进 classpath 时，
+         *   本模块会看到它根本不依赖的模块的类。多个模块里有同名类
+         *   （例如双方各有一个 BankCreditApprovalDetailMapper）就会
+         *   ConflictingBeanDefinitionException / 重复 Bean 启动失败。
+         *   用户实测踩过：fund 的 classpath 混进 creditor 后启动崩。
+         *
+         * 判定方式：拿 Maven 解析出的依赖 jar 名（形如
+         * `invest-api-system-3.6.5.jar`）反查模块 artifactId
+         * （`invest-api-system`），匹配上的才是真依赖。
          */
         const extra = [];
         const moduleRoot = moduleDir || path.dirname(path.resolve(rootDir, selector || '.'));
@@ -320,8 +339,45 @@ export async function resolveMavenClasspath({ mvn, rootDir, selector = '', modul
                 extra.push(classes);
             }
         };
+
+        /** 从 pom 取模块自己的 artifactId：先剥掉 <parent>，否则拿到的是父的 */
+        const artifactIdOf = (pomFile) => {
+            let text;
+            try {
+                text = fs.readFileSync(pomFile, 'utf8');
+            } catch {
+                return null;
+            }
+            const own = text.replace(/<parent>[\s\S]*?<\/parent>/, '');
+            const m = own.match(/<artifactId>([^<]+)<\/artifactId>/);
+            return m ? m[1].trim() : null;
+        };
+
+        const depsBase = new Set(deps.map((d) => path.basename(d).toLowerCase()));
+
+        /**
+         * 该模块是不是本模块的依赖（按依赖 jar 名反查 artifactId）。
+         *
+         * 用「artifactId- + 版本号开头」而不是单纯 `artifactId-`：
+         * 否则 `invest-api` 会误匹配 `invest-api-system-3.6.5.jar`，
+         * 把本该排除的模块又加回来。
+         */
+        const isDependencyModule = (dir) => {
+            const aid = artifactIdOf(path.join(dir, 'pom.xml'));
+            if (!aid) return true; // 推断不出就保留旧行为，宁可多不能少
+            const prefix = `${aid.toLowerCase()}-`;
+            for (const base of depsBase) {
+                if (!base.startsWith(prefix)) continue;
+                const rest = base.slice(prefix.length);
+                // 剩下必须是版本号（以数字开头），才算是这个 artifact 的 jar
+                if (/^\d/.test(rest)) return true;
+            }
+            return false;
+        };
+
+        // 本模块自己的 target/classes 一定要前置（覆盖仓库里的旧 jar）
         addTargetClasses(moduleRoot);
-        // 扫同 reactor 下的兄弟模块（最多两层目录）
+        // 扫同 reactor 下的兄弟模块（最多两层目录），只前置真依赖
         const scan = (dir, depth) => {
             if (depth > 2) return;
             let entries;
@@ -334,7 +390,7 @@ export async function resolveMavenClasspath({ mvn, rootDir, selector = '', modul
                 if (!entry.isDirectory()) continue;
                 const child = path.join(dir, entry.name);
                 if (entry.name === 'target' || entry.name === 'node_modules' || entry.name.startsWith('.')) continue;
-                if (fileExists(path.join(child, 'pom.xml'))) addTargetClasses(child);
+                if (fileExists(path.join(child, 'pom.xml')) && isDependencyModule(child)) addTargetClasses(child);
                 scan(child, depth + 1);
             }
         };

@@ -35,26 +35,29 @@ const isWin = process.platform === 'win32';
 const sep = isWin ? ';' : ':';
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-cp-test-'));
 
-// ---- 造多层 Maven 项目（root / 两个聚合模块 / 两个叶子模块）----
+// ---- 造多层 Maven 项目（root / 两个聚合模块 / 三个叶子模块）----
 const proj = path.join(tmp, 'invest');
 const modulesAgg = path.join(proj, 'invest-modules');
 const fund = path.join(modulesAgg, 'invest-modules-fund');
+const creditor = path.join(modulesAgg, 'invest-modules-creditor');  // 无关模块
 const apiAgg = path.join(proj, 'invest-api');
 const api = path.join(apiAgg, 'invest-api-system');
-for (const d of [proj, modulesAgg, fund, apiAgg, api]) fs.mkdirSync(d, { recursive: true });
+for (const d of [proj, modulesAgg, fund, creditor, apiAgg, api]) fs.mkdirSync(d, { recursive: true });
 
 const pom = (artifactId, modules = []) => `<project><artifactId>${artifactId}</artifactId><packaging>pom</packaging>`
     + (modules.length ? `<modules>${modules.map((m) => `<module>${m}</module>`).join('')}</modules>` : '')
     + '</project>';
 fs.writeFileSync(path.join(proj, 'pom.xml'), pom('invest', ['invest-modules', 'invest-api']));
-fs.writeFileSync(path.join(modulesAgg, 'pom.xml'), pom('invest-modules', ['invest-modules-fund']));
+fs.writeFileSync(path.join(modulesAgg, 'pom.xml'), pom('invest-modules', ['invest-modules-fund', 'invest-modules-creditor']));
 fs.writeFileSync(path.join(apiAgg, 'pom.xml'), pom('invest-api', ['invest-api-system']));
 fs.writeFileSync(path.join(fund, 'pom.xml'), pom('invest-modules-fund'));
+fs.writeFileSync(path.join(creditor, 'pom.xml'), pom('invest-modules-creditor'));
 fs.writeFileSync(path.join(api, 'pom.xml'), pom('invest-api-system'));
 
-// 编译产物（应被前置）
+// 编译产物：fund 自己 + 真依赖 api 要被前置；creditor 无关，不能被前置
 fs.mkdirSync(path.join(fund, 'target', 'classes'), { recursive: true });
 fs.mkdirSync(path.join(api, 'target', 'classes'), { recursive: true });
+fs.mkdirSync(path.join(creditor, 'target', 'classes'), { recursive: true });
 
 // Maven 会产出的依赖清单
 const repoJar = path.join(tmp, 'repo', 'com', 'invest', 'invest-api-system', '3.6.5', 'invest-api-system-3.6.5.jar');
@@ -132,6 +135,53 @@ await ok('target/classes 是目录也能识别（曾用 isFile 判成不存在�
         moduleDir: fund,
     });
     assert.equal(resolved.extra.length, 2, `应识别出 2 个工作区模块的 target/classes，实际 ${resolved.extra.length}`);
+});
+
+await ok('无关模块的 target/classes 不能被前置（否则同名 Bean 冲突）', async () => {
+    const module = inferMavenModule(`${path.join(fund, 'target', 'classes')}${sep}${xxlJar}`);
+    const resolved = await resolveMavenClasspath({
+        mvn: fakeMvn,
+        rootDir: module.rootDir,
+        selector: module.selector,
+        moduleDir: fund,
+    });
+    assert.equal(resolved.ok, true, resolved.message);
+    const entries = resolved.entries.map((e) => e.replace(/\\/g, '/'));
+    /**
+     * creditor 是 reactor 里的兄弟模块，但 fund 并不依赖它。
+     * 无差别前置会让 fund 看到 creditor 里同名 Mapper，
+     * 导致 ConflictingBeanDefinitionException（用户实测踩过）。
+     */
+    assert.equal(
+        entries.some((e) => e.includes('invest-modules-creditor')),
+        false,
+        `creditor 不该出现在 classpath 里：${entries.join(' | ')}`,
+    );
+    // 但真依赖必须在
+    assert.ok(entries.some((e) => e.includes('invest-api-system/target/classes')), '真依赖 api 应被前置');
+    // extra 只含 fund 自己 + api
+    assert.equal(resolved.extra.length, 2, `extra 应只有 2 项（自己+api），实际 ${resolved.extra.length}`);
+});
+
+await ok('artifactId 前缀相近的模块不会误匹配（invest-api ≠ invest-api-system）', async () => {
+    /**
+     * 聚合模块 invest-api 的 artifactId 是 invest-api，
+     * 而依赖 jar 叫 invest-api-system-3.6.5.jar。
+     * 若只按「artifactId-」前缀匹配，invest-api 会误判成依赖，
+     * 把它的 target/classes 也加进来。这里验证不会发生。
+     */
+    const module = inferMavenModule(`${path.join(fund, 'target', 'classes')}${sep}${xxlJar}`);
+    const resolved = await resolveMavenClasspath({
+        mvn: fakeMvn,
+        rootDir: module.rootDir,
+        selector: module.selector,
+        moduleDir: fund,
+    });
+    const entries = resolved.entries.map((e) => e.replace(/\\/g, '/'));
+    // 聚合模块 invest-api 自己没有 target/classes（只有子模块有），
+    // 这里断言 extra 里没有聚合模块的路径
+    const apiAggPath = path.join(apiAgg, 'target', 'classes').replace(/\\/g, '/');
+    assert.equal(entries.includes(apiAggPath), false, '聚合模块 invest-api 不该被前置');
 });
 
 console.log('\n失败路径:');

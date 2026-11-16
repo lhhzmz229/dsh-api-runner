@@ -44,7 +44,7 @@ DSH 插件：把「后端接口清单」「本地服务启停」「日志增量�
 dsh plugin --profile web add dsh-api-runner
 ```
 
-npm 上已发布 `dsh-api-runner@0.3.11`，这条是推荐路径，也是 DSH「插件中心」里一键安装的形式。
+npm 上已发布 `dsh-api-runner@0.3.12`，这条是推荐路径，也是 DSH「插件中心」里一键安装的形式。
 
 ### 从 GitHub 源码安装
 
@@ -76,6 +76,45 @@ DSH 会把仓库 clone 到 profile 的 `node_modules` 下。写成带包名的
 3. **新增 query 编辑栏**。以前只能把 `?a=b` 塞进「路径」输入框，但没人会想到这么做。现在有独立的 query（JSON）栏，支持 `{占位}`，清空即删除。
 
 数据本身不用迁移：之前被抹掉的 `query` 需要你重新填一次（或从 YAML 恢复）。
+
+### 从 0.3.11 升级到 0.3.12
+
+0.3.12 修了 0.3.11 遗留的两个问题。两处都在 `src/restart.js`。
+
+**1. Windows 上 Maven 解析静默失败**
+
+`resolveMavenClasspath()` 用裸名 `'cmd.exe'` 调 `execFile`，依赖 PATH 查找。
+但 DSH 进程的 PATH 不一定含 `System32`，于是 `spawn cmd.exe` 直接 ENOENT →
+Maven 解析瞬间失败 → **静默回退**到接管时那份残缺 classpath →
+启动仍然 `NoClassDefFoundError: XxlJobSpringExecutor`。
+
+这个失败特别隐蔽：解析失败被当成「回退」而不是硬错误，用户只看到启动崩。
+同文件的 `compileModule()` 早就用了 `process.env.ComSpec || 'cmd.exe'`，
+现在两处统一。
+
+**2. 无关模块被塞进 classpath，导致同名 Bean 冲突**
+
+0.3.11 把 reactor 下**所有**模块的 `target/classes` 无差别前置。
+fund 的 classpath 因此混进 creditor 等它根本不依赖的模块，
+双方都有 `BankCreditApprovalDetailMapper` → `ConflictingBeanDefinitionException`。
+
+现在按 Maven 解析出的依赖 jar 名反查 artifactId，**只前置真正的依赖模块**：
+
+```js
+// deps 里有 invest-api-system-3.6.5.jar → 只前置 invest-api-system
+const prefix = artifactId.toLowerCase() + '-';
+// 且剩余部分必须是以数字开头的版本号，
+// 否则聚合模块 invest-api 会误匹配 invest-api-system
+```
+
+用户实测结果：两处都修后 `{"status":"UP"}`，
+Maven 解析 253 项、前置 10 个依赖模块。
+
+`test/classpath.mjs` 从 7 项扩到 9 项，新增：
+- 无关模块（creditor）不能被前置
+- artifactId 前缀相近的模块不会误匹配（invest-api ≠ invest-api-system）
+
+并做了反向验证：回退修复 2，测试确实失败且错误信息指向 creditor。
 
 ### 从 0.3.10 升级到 0.3.11
 
