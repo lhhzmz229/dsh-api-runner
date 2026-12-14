@@ -403,8 +403,8 @@ Windows 下 link 路径写成 `link:D:/path/to/dsh-api-runner` 也等价。
 
 ## 兼容与运行要求
 
-- **DSH**：`>=0.1.0-rc.6 <0.2.0-0 || >=0.2.0-rc.1 <0.3.0-0`
-- **已验证环境**：DSH `0.2.1-alpha.1` / Windows
+- **DSH**：`>=0.1.0-rc.6 <0.2.0-0 || >=0.2.0-rc.1 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0`
+- **已验证环境**：DSH `0.2.1-alpha.1`、`0.3.0-rc.1` / Windows
 - **Node.js**：`>=22.5`（SQLite 用内置 `node:sqlite`，22.5 起才有）
 - **平台**：Windows / macOS / Linux（进程与端口发现按平台分流）
 - **可选环境**：JDK（`jps` / `jcmd`，用于 Java 服务发现与接管）、Maven（`mvn`，用于接管时编译）
